@@ -29,8 +29,8 @@ class RolloutBufferRolloutOnlyConfig(BaseConfig):
     loss_mask_type: A[
         str,
         Arg(
-            choices=["qwen", "qwen3", "distill_qwen"],
-            help="Loss mask type",
+            choices=["qwen", "qwen3", "distill_qwen", "generation"],
+            help="Loss mask type. generation: train the template's {% generation %} spans of one full render (needed for Qwen3.8 with thinking on)",
         ),
     ] = "qwen"
     rollout_sample_filter_path: A[

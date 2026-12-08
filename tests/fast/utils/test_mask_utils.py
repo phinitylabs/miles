@@ -183,3 +183,64 @@ def test_loss_mask_distill_skips_masked_answers():
     messages = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "OLD", "step_loss_mask": 0}, *tail]
     with pytest.raises(ValueError, match="step_loss_mask=1"):
         mask_generator.get_loss_mask(messages)
+
+
+GENERATION_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        },
+    }
+]
+GENERATION_MESSAGES = [
+    {"role": "system", "content": "SYSTEM MESSAGE FOR TESTING ONLY"},
+    {"role": "user", "content": "USER CONTENT FOR TESTING ONLY"},
+    {
+        "role": "assistant",
+        "content": "FIRST ANSWER",
+        "reasoning_content": "FIRST REASONING",
+        "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "bash", "arguments": {"command": "ls"}}}],
+    },
+    {"role": "tool", "content": "TOOL OUTPUT", "tool_call_id": "c1"},
+    {"role": "assistant", "content": "SECOND ANSWER", "reasoning_content": "SECOND REASONING"},
+]
+
+
+def test_loss_mask_generation_qwen38_thinking(model_name: str = "Qwen/Qwen3.8-27B"):
+    # Qwen3.8 adds a reasoning-effort system message to every render when thinking is on, which shifts
+    # the per-message cuts of the qwen3 mask; the generation mask renders once and trains the marked spans.
+    tokenizer = load_tokenizer(model_name)
+    gen = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="generation")
+    token_ids, loss_mask = gen.get_loss_mask(GENERATION_MESSAGES, tools=GENERATION_TOOLS)
+
+    full = tokenizer.apply_chat_template(GENERATION_MESSAGES, tools=GENERATION_TOOLS, tokenize=True, return_dict=False)
+    assert token_ids == list(full)  # nothing cut: exactly the inference-time tokens
+    texts = gen.get_text_from_loss_mask(token_ids, loss_mask)
+    assert len(texts) == 2
+    assert "FIRST REASONING" in texts[0] and "FIRST ANSWER" in texts[0] and "bash" in texts[0]
+    assert "SECOND REASONING" in texts[1] and texts[1].rstrip().endswith("<|im_end|>")
+    trained = "".join(texts)
+    for untrained in ("SYSTEM MESSAGE", "USER CONTENT", "TOOL OUTPUT", "<|im_start|>assistant"):
+        assert untrained not in trained
+
+
+def test_loss_mask_generation_step_loss_mask(model_name: str = "Qwen/Qwen3.8-27B"):
+    tokenizer = load_tokenizer(model_name)
+    gen = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="generation")
+    messages = [dict(m) for m in GENERATION_MESSAGES]
+    messages[2]["step_loss_mask"] = 0
+    token_ids, loss_mask = gen.get_loss_mask(messages, tools=GENERATION_TOOLS)
+    texts = gen.get_text_from_loss_mask(token_ids, loss_mask)
+    assert len(texts) == 1 and "SECOND ANSWER" in texts[0] and "FIRST ANSWER" not in texts[0]
+
+
+def test_loss_mask_generation_requires_tags(model_name: str = "Qwen/Qwen3-8B"):
+    tokenizer = load_tokenizer(model_name)
+    gen = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="generation")
+    if "{% generation %}" in (tokenizer.chat_template or "") or "generation %}" in (tokenizer.chat_template or ""):
+        pytest.skip("this template has generation tags")
+    with pytest.raises(ValueError, match="generation"):
+        gen.get_loss_mask(GENERATION_MESSAGES[:2] + [{"role": "assistant", "content": "x"}])
