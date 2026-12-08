@@ -116,6 +116,47 @@ class MultiTurnLossMaskGenerator:
 
         return all_token_ids, all_loss_masks
 
+    def gen_multi_turn_loss_mask_generation(
+        self, messages: list[dict], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
+        # Renders the whole conversation once and trains the spans the chat template marks with
+        # `{% generation %}` (transformers' return_assistant_tokens_mask). Templates that add their own
+        # system content per render (Qwen3.8 with thinking on adds a reasoning-effort system message)
+        # break the per-message cutting of the `qwen` / `qwen3` masks; this mode does not cut anything,
+        # so the tokens are exactly what the model sees at inference. Assistant messages with
+        # step_loss_mask != 1 have their span zeroed.
+        out = self.tokenizer.apply_chat_template(
+            messages,
+            tools=tools,
+            tokenize=True,
+            return_dict=True,
+            return_assistant_tokens_mask=True,
+        )
+        token_ids = list(out["input_ids"])
+        loss_mask = [int(x) for x in out["assistant_masks"]]
+        if not any(loss_mask):
+            raise ValueError(
+                "loss_mask_type=generation: the chat template marks no {% generation %} spans "
+                "(use a template with generation tags, or qwen/qwen3)"
+            )
+
+        spans, start = [], None
+        for i, m in enumerate(loss_mask + [0]):
+            if m and start is None:
+                start = i
+            elif not m and start is not None:
+                spans.append((start, i))
+                start = None
+        assistants = [m for m in messages if m["role"] == "assistant"]
+        if len(spans) != len(assistants):
+            raise ValueError(
+                f"loss_mask_type=generation: {len(spans)} generation spans for {len(assistants)} assistant messages"
+            )
+        for message, (lo, hi) in zip(assistants, spans):
+            if message.get("step_loss_mask", 1) != 1:
+                loss_mask[lo:hi] = [0] * (hi - lo)
+        return token_ids, loss_mask
+
     def gen_multi_turn_loss_mask_distill_qwen(
         self, messages: list[dict], tools: list[dict] = None
     ) -> tuple[list[int], list[int]]:
@@ -169,6 +210,8 @@ class MultiTurnLossMaskGenerator:
             return self.gen_multi_turn_loss_mask_qwen3(messages, tools)
         elif self.tokenizer_type == "distill_qwen":
             return self.gen_multi_turn_loss_mask_distill_qwen(messages, tools)
+        elif self.tokenizer_type == "generation":
+            return self.gen_multi_turn_loss_mask_generation(messages, tools)
         else:
             raise ValueError(f"Unsupported tokenizer type: {self.tokenizer_type}")
 
