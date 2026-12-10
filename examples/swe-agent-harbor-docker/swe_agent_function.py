@@ -119,6 +119,9 @@ async def run(
         "model": f"openai/{model_name}",
         "sampling_params": request_kwargs,
     }
+    # AGENT_API_KEY: bearer key the agent sends with every model call (a proxy in front of the session server checks it)
+    if os.environ.get("AGENT_API_KEY"):
+        request["api_key"] = os.environ["AGENT_API_KEY"]
 
     max_seq_len = metadata.get("max_seq_len")
     if max_seq_len is not None:
