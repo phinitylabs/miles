@@ -1,4 +1,5 @@
 import asyncio
+import os
 import logging
 from collections.abc import Sequence
 
@@ -137,7 +138,9 @@ async def wait_session_server_ready(args, *, provider: BaseWorkerProvider | None
 def _compute_external_addr(args, addr: HostAndPort) -> str:
     # SessionServerSpec keeps every instance on the head whenever this host is set
     if args.session_server_external_host:
-        return f"{args.session_server_external_host}:{addr.port}"
+        # MILES_SESSION_SERVER_EXTERNAL_PORT_OFFSET: publish port + offset, e.g. an auth proxy on a parallel port range
+        port = addr.port + int(os.environ.get("MILES_SESSION_SERVER_EXTERNAL_PORT_OFFSET", "0"))
+        return f"{args.session_server_external_host}:{port}"
     return addr.external_netloc
 
 
