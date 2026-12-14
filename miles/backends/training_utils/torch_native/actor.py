@@ -271,6 +271,11 @@ class TorchNativeTrainRayActor(TrainRayActor):
         )
         data_iterator = data_iterators[0]
 
+        # as on Megatron: --disable-compute-advantages-and-returns (SFT) needs no ref/actor log-prob passes
+        if not self.args.compute_advantages_and_returns:
+            routing_replay.rewind()
+            return data_iterator, num_microbatches
+
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
                 rollout_data.update(self._log_probs(self.ref_runner, data_iterator, num_microbatches, "ref_"))
