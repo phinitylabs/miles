@@ -244,3 +244,30 @@ def test_loss_mask_generation_requires_tags(model_name: str = "Qwen/Qwen3-8B"):
         pytest.skip("this template has generation tags")
     with pytest.raises(ValueError, match="generation"):
         gen.get_loss_mask(GENERATION_MESSAGES[:2] + [{"role": "assistant", "content": "x"}])
+
+
+def test_loss_mask_generation_adjacent_assistants_share_a_span(model_name: str = "thinkingmachines/Inkling-2-Mini"):
+    # Inkling renders back-to-back assistant messages with nothing untrained between them: one span for the run
+    tokenizer = load_tokenizer(model_name)
+    gen = MultiTurnLossMaskGenerator(tokenizer, tokenizer_type="generation")
+    messages = [
+        {"role": "user", "content": "USER CONTENT FOR TESTING ONLY"},
+        {"role": "assistant", "content": "FIRST ANSWER"},
+        {"role": "assistant", "content": "SECOND ANSWER"},
+        {"role": "user", "content": "AGAIN"},
+        {"role": "assistant", "content": "THIRD ANSWER"},
+    ]
+    token_ids, loss_mask = gen.get_loss_mask(messages)
+    trained = "".join(gen.get_text_from_loss_mask(token_ids, loss_mask))
+    assert all(a in trained for a in ("FIRST ANSWER", "SECOND ANSWER", "THIRD ANSWER"))
+    assert "USER CONTENT" not in trained and "AGAIN" not in trained
+
+    masked = [dict(m) for m in messages]
+    masked[1]["step_loss_mask"] = masked[2]["step_loss_mask"] = 0
+    token_ids, loss_mask = gen.get_loss_mask(masked)
+    trained = "".join(gen.get_text_from_loss_mask(token_ids, loss_mask))
+    assert "FIRST ANSWER" not in trained and "SECOND ANSWER" not in trained and "THIRD ANSWER" in trained
+
+    masked[2]["step_loss_mask"] = 1
+    with pytest.raises(ValueError, match="disagree"):
+        gen.get_loss_mask(masked)

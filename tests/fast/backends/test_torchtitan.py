@@ -448,6 +448,7 @@ def _config_args(**overrides: object) -> Namespace:
         titan_fsdp_reduce_dtype="float32",
         titan_fp8_recipe=None,
         titan_fp8_filter_fqns=[],
+        titan_row_norm_projection=False,
         save=None,
         load=None,
     )

@@ -148,13 +148,33 @@ class MultiTurnLossMaskGenerator:
                 spans.append((start, i))
                 start = None
         assistants = [m for m in messages if m["role"] == "assistant"]
-        if len(spans) != len(assistants):
+        # Templates that put nothing between back-to-back assistant messages (Inkling) render them as one
+        # contiguous span, so a span covers a run of consecutive assistant messages.
+        runs: list[list[dict]] = []
+        for prev, message in zip([None] + messages[:-1], messages):
+            if message["role"] != "assistant":
+                continue
+            if prev is not None and prev["role"] == "assistant" and runs:
+                runs[-1].append(message)
+            else:
+                runs.append([message])
+        if len(spans) == len(assistants):
+            groups = [[m] for m in assistants]
+        elif len(spans) == len(runs):
+            groups = runs
+        else:
             raise ValueError(
                 f"loss_mask_type=generation: {len(spans)} generation spans for {len(assistants)} assistant messages"
             )
-        for message, (lo, hi) in zip(assistants, spans):
-            if message.get("step_loss_mask", 1) != 1:
+        for group, (lo, hi) in zip(groups, spans):
+            keep = {m.get("step_loss_mask", 1) == 1 for m in group}
+            if keep == {False}:
                 loss_mask[lo:hi] = [0] * (hi - lo)
+            elif len(keep) > 1:
+                raise ValueError(
+                    "loss_mask_type=generation: consecutive assistant messages render as one span but disagree "
+                    "on step_loss_mask"
+                )
         return token_ids, loss_mask
 
     def gen_multi_turn_loss_mask_distill_qwen(

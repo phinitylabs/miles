@@ -33,6 +33,10 @@ class TorchtitanArgs(FSDPArgs):
     titan_fp8_recipe: str | None = None
     # module FQN substrings kept in BF16 when --titan-fp8-recipe is set
     titan_fp8_filter_fqns: list[str] = field(default_factory=list)
+    # --optimizer muon: DistMuon on the model's matrix parameters, AdamW on the rest
+    muon_momentum: float = 0.95
+    # keep each weight row at its pretrained norm after every optimizer step (models trained on a hypersphere)
+    titan_row_norm_projection: bool = False
 
 
 def build_torchtitan_parser(extra_args_provider=None):
