@@ -90,3 +90,26 @@ def as_trained(model):
         if module is not None:
             module.float()
     return model
+
+
+def eager_relative_attention(q_THD, k_TKD, v_TKD, rel_THE, docs, *, window, scale):
+    """``layers.relative_attention`` as dense eager ops: FlexAttention has no backward on CPU, so the gradient
+    tests patch this in."""
+    length, heads, _ = q_THD.shape
+    k_THD = k_TKD.repeat_interleave(heads // k_TKD.shape[1], dim=1).float()
+    v_THD = v_TKD.repeat_interleave(heads // v_TKD.shape[1], dim=1).float()
+    scores_HTT = scale * torch.einsum("qhd,khd->hqk", q_THD.float(), k_THD)
+    index = torch.arange(length, device=q_THD.device)
+    distance_TT = index[:, None] - index[None, :]
+    extent = rel_THE.shape[-1]
+    bias_HTT = (
+        rel_THE.permute(1, 0, 2).float().gather(2, distance_TT.clamp(0, extent - 1).expand(heads, length, length))
+    )
+    scores_HTT = torch.where((distance_TT >= 0) & (distance_TT < extent), scores_HTT + bias_HTT, scores_HTT)
+    keep_TT = (distance_TT >= 0) & (docs.doc_ids[:, None] == docs.doc_ids[None, :])
+    if window is not None:
+        keep_TT &= distance_TT <= window
+    scores_HTT = scores_HTT.masked_fill(~keep_TT, float("-inf"))
+    lse_HT = torch.logsumexp(scores_HTT, dim=-1)
+    out_THD = torch.einsum("hqk,khd->qhd", torch.softmax(scores_HTT, dim=-1), v_THD)
+    return out_THD, lse_HT.permute(1, 0)

@@ -15,12 +15,14 @@ from miles.backends.training_utils.data.sampling_mask import (
     get_rollout_sampling_masks,
     rollout_topk_candidate_ids,
 )
+from miles.backends.training_utils.loss.hub.lm_head_tiles import torch_lm_head_log_probs_and_entropy
 from miles.backends.training_utils.loss.hub.math_utils import (
     calculate_log_probs_and_entropy,
     true_on_policy_full_log_probs,
 )
 from miles.backends.training_utils.loss.hub.score_centering import selected_log_probs_and_entropy
 from miles.backends.training_utils.parallel import get_parallel_state
+from miles.platforms import current_platform
 from miles.utils.sampling_mask import RolloutSamplingMask
 from miles.utils.types import RolloutBatch
 
@@ -440,12 +442,6 @@ def _fused_log_probs_and_entropy(
     """All samples' response rows through one ``fused_log_probs_and_entropy`` call. With ``lm_head``,
     ``logits`` is the output layer's input and ``fused_lm_head_log_probs_and_entropy`` projects the scored
     rows a tile at a time."""
-    # imported here: the op needs triton, which not every host that imports the losses has
-    from miles.backends.training_utils.loss.hub.fused_log_probs import (
-        fused_lm_head_log_probs_and_entropy,
-        fused_log_probs_and_entropy,
-    )
-
     flat_output, layout = _local_response_layout(
         logits,
         args=args,
@@ -476,7 +472,7 @@ def _fused_log_probs_and_entropy(
         entropy_requires_grad=entropy_requires_grad,
     )
     if lm_head is not None:
-        log_probs, entropy = fused_lm_head_log_probs_and_entropy(
+        log_probs, entropy = _lm_head_log_probs_and_entropy(
             flat_output,
             lm_head.project,
             rows,
@@ -485,6 +481,9 @@ def _fused_log_probs_and_entropy(
             **common,
         )
     else:
+        # imported here: the op needs triton, which not every host that imports the losses has
+        from miles.backends.training_utils.loss.hub.fused_log_probs import fused_log_probs_and_entropy
+
         log_probs, entropy = fused_log_probs_and_entropy(
             flat_output,
             rows,
@@ -557,3 +556,18 @@ def get_values(
         )
 
     return res
+
+
+def _lm_head_log_probs_and_entropy(
+    hidden, project, rows, targets, **kwargs
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``--log-probs-backend fused_lm_head``: the Triton op per tile where it runs, else the torch log-softmax per
+    tile (CPU, or a platform without the Triton kernels). Both project one tile of rows at a time."""
+    if current_platform.triton_kernels and hidden.device.type == current_platform.device_type:
+        # imported here: the op needs triton, which not every host that imports the losses has
+        from miles.backends.training_utils.loss.hub.fused_log_probs import fused_lm_head_log_probs_and_entropy
+
+        return fused_lm_head_log_probs_and_entropy(hidden, project, rows, targets, **kwargs)
+    # Megatron (CUDA only) pads its vocabulary; every other backend's logits are unpadded
+    assert kwargs.pop("vocab_size") is None, "the torch fused_lm_head op takes unpadded logits"
+    return torch_lm_head_log_probs_and_entropy(hidden, project, rows, targets, **kwargs)

@@ -600,6 +600,12 @@ def build_trainer_config(
 
     parallelism = _parallelism_config(args)
     model = build_model_config(args, parallelism=parallelism, hf_assets_path=hf_assets_path)
+    # --gradient-checkpointing wins over a model's own per-layer checkpoint (Inkling2): torch_remat already recomputes
+    # every block, and a second checkpoint inside it would run each layer's forward three times
+    if args.backend.gradient_checkpointing and hasattr(
+        model, "activation_checkpoint"
+    ):  # config-access-exempt: only models that checkpoint their own layers have the field
+        model.activation_checkpoint = False
     model.enable_weight_tying = ties_embeddings
     if ties_embeddings:
         logger.info("Checkpoint ties lm_head to the embedding; excluding lm_head.weight from the HF export")
@@ -629,6 +635,7 @@ def build_trainer_config(
         compile_backend=compile_backend,
         true_on_policy=args.true_on_policy_mode,
         row_norm_projection=args.backend.titan_row_norm_projection,
+        lm_head_in_loss=args.log_probs_backend == "fused_lm_head",
         output_dir=os.path.join(
             args.backend.save or tempfile.mkdtemp(prefix="miles-torchtitan-"), "torchtitan", dump_subdir
         ),

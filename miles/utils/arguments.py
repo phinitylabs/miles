@@ -948,10 +948,9 @@ def validate_log_probs_backend_args(args) -> None:
 
 def _validate_fused_lm_head_args(args) -> None:
     """The model returns the output layer's input, so only losses that score target tokens can read it."""
-    if args.train_backend != "megatron":
-        raise ValueError(
-            "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
-        )
+    # megatron: GPTModel's output_processor; torchtitan: a model with project_logits (checked when TitanTrainer builds it)
+    if args.train_backend not in ("megatron", "torchtitan"):
+        raise ValueError("--log-probs-backend fused_lm_head needs --train-backend megatron or torchtitan")
     if args.loss_type not in ("policy_loss", "sft_loss"):
         raise ValueError(
             f"--log-probs-backend fused_lm_head supports --loss-type policy_loss and sft_loss, got {args.loss_type}"
@@ -959,6 +958,11 @@ def _validate_fused_lm_head_args(args) -> None:
     # the raw flag: args.multi_lora is derived from it later, in validate_lora_args
     if args.multi_lora_n_adapters > 0:
         raise ValueError("--log-probs-backend fused_lm_head does not support multi-LoRA (--multi-lora-n-adapters)")
+    if args.train_backend == "megatron":
+        _validate_fused_lm_head_megatron_args(args)
+
+
+def _validate_fused_lm_head_megatron_args(args) -> None:
     # Megatron runs the combined 1F1B schedule only with this overlap, and that schedule takes no output_processor
     if args.overlap_moe_expert_parallel_comm:
         raise ValueError(
@@ -978,7 +982,7 @@ def _validate_fused_lm_head_args(args) -> None:
 def _validate_fused_lm_head_lora_targets(args) -> None:
     """Bridge wraps a LoRA-adapted output layer in LoRALinear, which has none of the Megatron layer's attributes
     fused_lm_head reads."""
-    if args.log_probs_backend != "fused_lm_head" or not is_lora_enabled(args):
+    if args.log_probs_backend != "fused_lm_head" or args.train_backend != "megatron" or not is_lora_enabled(args):
         return
     adapted = unembed_lora_targets(args.hf_lora_targets, load_hf_config(args.hf_checkpoint).to_dict())
     if adapted:
