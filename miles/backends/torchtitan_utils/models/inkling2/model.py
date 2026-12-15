@@ -60,20 +60,27 @@ class LoopQueries(Module):
         return block_attn_res(bank, None, queries[2 * core_index + int(module in ("mlp", "v"))])
 
 
+def _mm_fp32_out(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` with an fp32 result; the CPU has no ``mm.dtype`` kernel, so there (CPU tests) it upcasts first."""
+    if a.device.type == "cpu":
+        return torch.mm(a.float(), b.float())
+    return torch.mm(a, b, out_dtype=torch.float32)
+
+
 class _Fp32OutMatmul(torch.autograd.Function):
     """x @ w.T in bf16 with an fp32 result; torch.mm(out_dtype=...) has no autograd formula."""
 
     @staticmethod
     def forward(ctx, x_TD: torch.Tensor, w_VD: torch.Tensor) -> torch.Tensor:
         ctx.save_for_backward(x_TD, w_VD)
-        return torch.mm(x_TD, w_VD.t(), out_dtype=torch.float32)
+        return _mm_fp32_out(x_TD, w_VD.t())
 
     @staticmethod
     def backward(ctx, grad_TV: torch.Tensor):
         x_TD, w_VD = ctx.saved_tensors
         grad_TV = grad_TV.to(x_TD.dtype)
-        grad_x = torch.mm(grad_TV, w_VD, out_dtype=torch.float32).to(x_TD.dtype)
-        grad_w = torch.mm(grad_TV.t(), x_TD, out_dtype=torch.float32).to(w_VD.dtype)
+        grad_x = _mm_fp32_out(grad_TV, w_VD).to(x_TD.dtype)
+        grad_w = _mm_fp32_out(grad_TV.t(), x_TD).to(w_VD.dtype)
         return grad_x, grad_w
 
 
@@ -149,7 +156,12 @@ class Inkling2Block(Module):
         partial: torch.Tensor,
         docs: PackedDocs,
         messages: tuple[LoopQueries, list[torch.Tensor], int] | None = None,
-    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
+        """``(new_partial, *appended_blocks)``: the new partial sum, then the closed block if this layer closes one.
+
+        A flat tuple of tensors, which torch_remat's checkpoint (``--gradient-checkpointing``) requires of a block's
+        output; ``Inkling2Model._run_layer`` appends the closed block to the caller's list.
+        """
         streams = self._attention_inputs(blocks, partial)
         if messages is not None:
             loop_queries, bank, core_index = messages
@@ -180,8 +192,8 @@ class Inkling2Block(Module):
         mlp = self.mlp_sconv(self.feed_forward(self.mlp_norm(mlp_input)), docs.positions)
 
         if self.is_block_boundary:
-            return [*blocks, partial], (attention.float() + mlp.float()).to(partial.dtype)
-        return blocks, (partial.float() + attention.float() + mlp.float()).to(partial.dtype)
+            return (attention.float() + mlp.float()).to(partial.dtype), partial
+        return ((partial.float() + attention.float() + mlp.float()).to(partial.dtype),)
 
 
 class Inkling2Model(Decoder):
@@ -289,19 +301,23 @@ class Inkling2Model(Decoder):
             local.mul_((targets[name] / norms.clamp(min=1e-12)).to(local.dtype))
 
     def _run_layer(self, layer, blocks, partial, docs, messages=None):
-        if not (self.activation_checkpoint and torch.is_grad_enabled()):
-            return layer(blocks, partial, docs, messages)
-        count = len(blocks)
-        bank = messages[1] if messages is not None else []
+        """One layer on ``(blocks, partial)``; with ``activation_checkpoint`` its activations are recomputed in backward.
 
-        def run(partial_, *tensors):
-            blocks_ = list(tensors[:count])
-            messages_ = None if messages is None else (messages[0], list(tensors[count:]), messages[2])
-            new_blocks, new_partial = layer(blocks_, partial_, docs, messages_)
-            return (new_partial, *new_blocks[count:])
+        ``activation_checkpoint`` is off when torchtitan's torch_remat already wraps every block
+        (``--gradient-checkpointing``), so no layer is recomputed twice.
+        """
+        if self.activation_checkpoint and torch.is_grad_enabled():
+            count = len(blocks)
+            bank = messages[1] if messages is not None else []
 
-        new_partial, *appended = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
-        return [*blocks, *appended], new_partial
+            def run(partial_, *tensors):
+                messages_ = None if messages is None else (messages[0], list(tensors[count:]), messages[2])
+                return layer(list(tensors[:count]), partial_, docs, messages_)
+
+            new_partial, *closed = checkpoint(run, partial, *blocks, *bank, use_reentrant=False)
+        else:
+            new_partial, *closed = layer(blocks, partial, docs, messages)
+        return [*blocks, *closed], new_partial
 
     def forward(
         self,
@@ -333,6 +349,15 @@ class Inkling2Model(Decoder):
         hidden = self.norm(block_attn_res(blocks, partial, self.output_query()))
         if self._skip_lm_head:
             return hidden
+        return self.project_logits(hidden)
+
+    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """``[..., dim]`` final hidden states to fp32 ``[..., unpadded_vocab]`` logits: the output layer, then the
+        softcap. ``forward`` ends with it, unless ``_skip_lm_head`` (``--log-probs-backend fused_lm_head``), where the
+        loss calls it on one tile of rows at a time instead.
+
+        A fresh tensor: the fused op writes its gradient into these logits in place.
+        """
         logits = self.lm_head(hidden)[..., : self.unpadded_vocab_size]
         cap = self.final_logit_softcapping
-        return cap * torch.tanh(logits / cap) if cap else logits
+        return cap * torch.tanh(logits / cap) if cap else logits.contiguous()

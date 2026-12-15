@@ -1303,6 +1303,12 @@ def test_fused_lm_head_backend_rejects_what_it_does_not_cover(extra, message):
         validate_log_probs_backend_args(_fused_lm_head_args(extra))
 
 
+def test_fused_lm_head_backend_accepts_torchtitan_and_skips_the_megatron_schedule_checks():
+    args = _fused_lm_head_args(["--train-backend", "torchtitan", "--loss-type", "sft_loss"])
+    args.overlap_moe_expert_parallel_comm = True  # a Megatron flag; torchtitan has no combined 1F1B schedule
+    validate_log_probs_backend_args(args)
+
+
 @pytest.mark.parametrize(
     ("megatron_flag", "message"),
     [
@@ -1330,6 +1336,7 @@ def test_fused_lm_head_backend_rejects_megatron_schedules_it_breaks(megatron_fla
 def test_fused_lm_head_backend_rejects_lora_on_the_output_layer(backend, lora_rank, targets, rejected):
     args = SimpleNamespace(
         log_probs_backend=backend,
+        train_backend="megatron",
         lora_rank=lora_rank,
         lora_adapter_path=None,
         hf_lora_targets=targets,

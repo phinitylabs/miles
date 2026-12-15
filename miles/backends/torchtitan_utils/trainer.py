@@ -14,6 +14,7 @@ from torchtitan.training_engine import TrainingEngine
 
 from miles import platforms
 from miles.backends.torchtitan_utils import routing_replay
+from miles.backends.torchtitan_utils.loss import ModelLMHead, RLLossAdapter
 from miles.backends.training_utils.torch_native.step_runner import StepMetrics
 
 _FLEX_BLOCK = 128
@@ -26,6 +27,17 @@ def _force_sum_reduction(model_parts: list[torch.nn.Module]) -> None:
         for module in model.modules():
             if isinstance(module, FSDPModule):
                 module.set_force_sum_reduction_for_comms(True)
+
+
+def _move_lm_head_into_loss(model: torch.nn.Module, loss_fn: RLLossAdapter) -> None:
+    """The last model part returns its final hidden states, and the loss runs its output layer on the rows it scores."""
+    if not hasattr(model, "project_logits"):  # config-access-exempt: the model class decides; refused at build
+        raise ValueError(
+            f"--log-probs-backend fused_lm_head needs a torchtitan model with project_logits(); "
+            f"{type(model).__name__} has none"
+        )
+    model._skip_lm_head = True
+    loss_fn.set_lm_head(ModelLMHead(model))
 
 
 def _compile_blocks(model_parts: list[torch.nn.Module], *, backend: str) -> None:
@@ -68,6 +80,9 @@ class TitanTrainer(Configurable):
         true_on_policy: bool = False
         # rescale weight rows to their pretrained norms around every optimizer step (model.project_row_norms)
         row_norm_projection: bool = False
+        # --log-probs-backend fused_lm_head: the model returns its final hidden states and the loss projects the
+        # scored rows a tile at a time through model.project_logits
+        lm_head_in_loss: bool = False
 
         def __post_init__(self) -> None:
             TrainingEngine.Config.__post_init__(self)
@@ -111,6 +126,8 @@ class TitanTrainer(Configurable):
         self.optimizers = self.engine.optim.optimizers
         self.device = self.engine.device
         self.loss_fn = self.engine.loss_fn
+        if config.lm_head_in_loss:
+            _move_lm_head_into_loss(self.model_parts[-1], self.loss_fn)
 
     @property
     def step(self) -> int:

@@ -9,7 +9,7 @@ No-grad passes call the same function, so their log-probs equal the training for
 up to the order NCCL adds more than two shards.
 
 ``fused_lm_head_log_probs_and_entropy`` computes the same from the output layer's input, projecting a tile
-of rows at a time under activation checkpointing, so the logits never exist beyond one tile.
+of rows at a time (``lm_head_tiles.tiled_lm_head_log_probs_and_entropy``), so the logits never exist beyond one tile.
 """
 
 from collections.abc import Callable
@@ -18,8 +18,8 @@ from dataclasses import dataclass
 import torch
 import torch.distributed as dist
 from torch import Tensor
-from torch.utils.checkpoint import checkpoint
 
+from miles.backends.training_utils.loss.hub.lm_head_tiles import tiled_lm_head_log_probs_and_entropy
 from miles.kernels.softmax import token_log_softmax as kernels
 
 
@@ -128,27 +128,22 @@ def fused_lm_head_log_probs_and_entropy(
     own backward, so the output layer computes its gradients. The largest buffer is one tile of logits.
     """
 
-    def tile_log_probs(hidden: Tensor, row_tile: Tensor, target_tile: Tensor) -> tuple[Tensor, Tensor | None]:
-        tile_hidden = hidden.index_select(0, row_tile)
+    def tile_op(logits: Tensor, tile_targets: Tensor) -> tuple[Tensor, Tensor | None]:
         return fused_log_probs_and_entropy(
-            project(tile_hidden),
-            torch.arange(tile_hidden.size(0), device=tile_hidden.device),
-            target_tile,
+            logits,
+            torch.arange(logits.size(0), device=logits.device),
+            tile_targets,
             tp_group=tp_group,
             vocab_size=vocab_size,
             temperature=temperature,
             with_entropy=with_entropy,
             entropy_requires_grad=entropy_requires_grad,
-            inplace_backward=True,  # the tile's logits exist only inside this checkpoint
+            inplace_backward=True,  # the tile's logits exist only inside its checkpoint
         )
 
-    # an empty selection still splits into one empty tile, so a rank that scores nothing stays in the graph
-    tiles = [
-        checkpoint(tile_log_probs, hidden, row_tile, target_tile, use_reentrant=False)
-        for row_tile, target_tile in zip(rows.split(tile_rows), targets.split(tile_rows), strict=True)
-    ]
-    log_probs = torch.cat([log_probs for log_probs, _ in tiles])
-    return log_probs, (torch.cat([entropy for _, entropy in tiles]) if with_entropy else None)
+    return tiled_lm_head_log_probs_and_entropy(
+        hidden, project, rows, targets, tile_rows=tile_rows, tile_op=tile_op, with_entropy=with_entropy
+    )
 
 
 def _softmax_stats(logits, rows, targets, options: _FusedOptions) -> kernels.SoftmaxStats:

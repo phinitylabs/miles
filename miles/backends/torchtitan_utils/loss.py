@@ -1,9 +1,25 @@
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 from torch.distributed._functional_collectives import all_gather_single_autograd
 from torchtitan.components.loss import BaseLoss
+
+
+class _ProjectsLogits(Protocol):
+    def project_logits(self, hidden: torch.Tensor) -> torch.Tensor: ...
+
+
+@dataclass(frozen=True)
+class ModelLMHead:
+    """A model's output layer as the loss's ``lm_head`` (``--log-probs-backend fused_lm_head``): the model returns
+    its final hidden states and the loss projects the rows it scores, a tile at a time."""
+
+    model: _ProjectsLogits
+
+    def project(self, hidden_rows: torch.Tensor) -> torch.Tensor:
+        return self.model.project_logits(hidden_rows)
 
 
 class RLLossAdapter(BaseLoss):
@@ -19,9 +35,14 @@ class RLLossAdapter(BaseLoss):
         self._results: dict[int, object] = {}
         self._cp_mesh = None
         self._grad_scale = 1.0
+        self._lm_head: ModelLMHead | None = None
 
     def set_context_parallel(self, mesh) -> None:
         self._cp_mesh = mesh
+
+    def set_lm_head(self, lm_head: ModelLMHead) -> None:
+        """``pred`` is the final hidden states from now on; each batch the closure reads gets ``lm_head``."""
+        self._lm_head = lm_head
 
     def set_gradient_scale(self, scale: float) -> None:
         self._grad_scale = scale
@@ -43,6 +64,8 @@ class RLLossAdapter(BaseLoss):
 
         index = int(target.flatten()[0])
         batch = self._batches[index]
+        if self._lm_head is not None:
+            batch = {**batch, "lm_head": self._lm_head}  # a copy: the step's batches stay as the actor built them
         if self._is_training:
             loss, log_dict = self._closure(pred, batch)
             self._results[index] = log_dict

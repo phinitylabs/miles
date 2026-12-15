@@ -452,7 +452,9 @@ def _config_args(**overrides: object) -> Namespace:
         save=None,
         load=None,
     )
-    return Namespace(backend=TorchtitanArgsNamespace(**{**base, **overrides}), true_on_policy_mode=False)
+    return Namespace(
+        backend=TorchtitanArgsNamespace(**{**base, **overrides}), true_on_policy_mode=False, log_probs_backend="torch"
+    )
 
 
 def _checkpoint_dir(tmp_path, **config) -> str:
